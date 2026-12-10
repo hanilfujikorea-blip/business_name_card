@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const nodemailer = require('nodemailer');
 const { createBusinessCardOrderHandler } = require('../businessCardOrderServer.cjs');
 
 function createMemoryQuery() {
@@ -55,6 +56,77 @@ function createResponse() {
 
 function request(method, url, cookie = '', body = {}) {
   return { method, url, headers: { cookie }, body };
+}
+
+function createBusinessCardTestContext({ mailEnabled = false } = {}) {
+  const envValues = {
+    DB_PROVIDER: 'local',
+    BUSINESS_CARD_MAIL_ENABLED: String(mailEnabled),
+    BUSINESS_CARD_SMTP_HOST: 'smtp.test.invalid',
+    BUSINESS_CARD_SMTP_PORT: '587',
+    BUSINESS_CARD_SMTP_SECURE: 'false',
+    BUSINESS_CARD_SMTP_USER: 'test-sender@example.invalid',
+    BUSINESS_CARD_SMTP_PASSWORD: 'test-password',
+    BUSINESS_CARD_MAIL_FROM: 'test-sender@example.invalid',
+  };
+  const previousEnv = new Map(Object.keys(envValues).map(key => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(envValues)) process.env[key] = value;
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hfk-business-card-test-'));
+  const memory = createMemoryQuery();
+  const handler = createBusinessCardOrderHandler({
+    runQuery: payload => memory.run(payload),
+    withPostgresTransaction: async callback => callback({ query: async () => ({ rows: [] }) }),
+    parseJsonBody: async req => req.body,
+    sendJson: (res, statusCode, payload) => {
+      res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    },
+    uploadsDir: tempRoot,
+  });
+
+  return {
+    memory,
+    handler,
+    issueSession(user) {
+      const response = createResponse();
+      handler.issueSession(response, user);
+      return String(response.headers['set-cookie']).split(';')[0];
+    },
+    async send(method, url, cookie = '', body = {}) {
+      const response = createResponse();
+      await handler.handle(request(method, url, cookie, body), response);
+      return response;
+    },
+    async createOrder(cookie, { quantity = 200, cardData = {} } = {}) {
+      const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+      return this.send('POST', '/api/business-card/orders', cookie, {
+        cardData: {
+          koreanName: '테스트직원',
+          englishName: 'TEST USER',
+          companyKo: '한일후지코리아(주)',
+          departmentKo: '영업부',
+          mobilePhone: '010-0000-0000',
+          email: 'test@example.invalid',
+          ...cardData,
+        },
+        quantity,
+        imageDataUrl: `data:image/jpeg;base64,${jpeg}`,
+      });
+    },
+    cleanup() {
+      try {
+        const resolvedTemp = path.resolve(tempRoot);
+        if (!resolvedTemp.startsWith(path.resolve(os.tmpdir()))) throw new Error('Unsafe temp cleanup target.');
+        fs.rmSync(resolvedTemp, { recursive: true, force: true });
+      } finally {
+        for (const [key, previousValue] of previousEnv) {
+          if (previousValue === undefined) delete process.env[key];
+          else process.env[key] = previousValue;
+        }
+      }
+    },
+  };
 }
 
 test('semi-automatic orders persist and failed mail remains retryable', async () => {
@@ -229,5 +301,142 @@ test('semi-automatic orders persist and failed mail remains retryable', async ()
     fs.rmSync(resolvedTemp, { recursive: true, force: true });
     if (previousProvider === undefined) delete process.env.DB_PROVIDER; else process.env.DB_PROVIDER = previousProvider;
     if (previousMailEnabled === undefined) delete process.env.BUSINESS_CARD_MAIL_ENABLED; else process.env.BUSINESS_CARD_MAIL_ENABLED = previousMailEnabled;
+  }
+});
+
+test('applicants only see their own orders while admins see all orders', async () => {
+  const context = createBusinessCardTestContext();
+  try {
+    const firstUserCookie = context.issueSession({ id: 'USER_A', name: '직원 A', role: 'USER' });
+    const secondUserCookie = context.issueSession({ id: 'USER_B', name: '직원 B', role: 'USER' });
+    const adminCookie = context.issueSession({ id: 'ADMIN_A', name: '관리자', role: 'ADMIN' });
+
+    const firstOrderResponse = await context.createOrder(firstUserCookie, {
+      cardData: { koreanName: '직원 A', email: 'a@example.invalid' },
+    });
+    const secondOrderResponse = await context.createOrder(secondUserCookie, {
+      cardData: { koreanName: '직원 B', email: 'b@example.invalid' },
+    });
+    assert.equal(firstOrderResponse.statusCode, 201);
+    assert.equal(secondOrderResponse.statusCode, 201);
+
+    const firstList = await context.send('GET', '/api/business-card/orders', firstUserCookie);
+    const secondList = await context.send('GET', '/api/business-card/orders', secondUserCookie);
+    const adminList = await context.send('GET', '/api/business-card/orders', adminCookie);
+
+    assert.deepEqual(firstList.payload.orders.map(order => order.requester_id), ['USER_A']);
+    assert.deepEqual(secondList.payload.orders.map(order => order.requester_id), ['USER_B']);
+    assert.deepEqual(new Set(adminList.payload.orders.map(order => order.requester_id)), new Set(['USER_A', 'USER_B']));
+  } finally {
+    context.cleanup();
+  }
+});
+
+test('non-admin users are forbidden from settings and order action endpoints', async () => {
+  const context = createBusinessCardTestContext();
+  try {
+    const userCookie = context.issueSession({ id: 'USER_A', name: '직원 A', role: 'USER' });
+    const orderResponse = await context.createOrder(userCookie);
+    assert.equal(orderResponse.statusCode, 201);
+    const orderId = orderResponse.payload.order.id;
+
+    const forbiddenResponses = await Promise.all([
+      context.send('POST', '/api/business-card/settings', userCookie, {
+        sendMode: 'automatic', recipientEmail: 'orders@example.invalid',
+      }),
+      context.send('POST', `/api/business-card/orders/${orderId}/approve`, userCookie),
+      context.send('POST', `/api/business-card/orders/${orderId}/reject`, userCookie, { reason: '반려 사유' }),
+      context.send('POST', `/api/business-card/orders/${orderId}/retry`, userCookie),
+    ]);
+
+    assert.deepEqual(forbiddenResponses.map(response => response.statusCode), [403, 403, 403, 403]);
+    assert.equal(context.memory.tables.business_card_orders[0].status, 'pending_approval');
+  } finally {
+    context.cleanup();
+  }
+});
+
+test('semi-automatic approval can retry a failed SMTP send successfully', async () => {
+  const context = createBusinessCardTestContext({ mailEnabled: true });
+  const originalCreateTransport = nodemailer.createTransport;
+  const deliveries = [];
+  nodemailer.createTransport = options => ({
+    async sendMail(message) {
+      deliveries.push({ options, message });
+      if (deliveries.length === 1) throw new Error('Simulated SMTP connection failure');
+      return { messageId: '<retry-success@example.invalid>' };
+    },
+  });
+
+  try {
+    const userCookie = context.issueSession({ id: 'USER_MAIL', name: '메일 테스트 직원', role: 'USER' });
+    const adminCookie = context.issueSession({ id: 'ADMIN_MAIL', name: '메일 테스트 관리자', role: 'ADMIN' });
+    const settingsResponse = await context.send('POST', '/api/business-card/settings', adminCookie, {
+      sendMode: 'semi_automatic', recipientEmail: 'orders@example.invalid',
+    });
+    assert.equal(settingsResponse.statusCode, 200);
+    assert.equal(settingsResponse.payload.sendMode, 'semi_automatic');
+
+    const createResponse = await context.createOrder(userCookie, { quantity: 400 });
+    assert.equal(createResponse.statusCode, 201);
+    assert.equal(createResponse.payload.order.status, 'pending_approval');
+    assert.equal(deliveries.length, 0);
+
+    const failedApproval = await context.send(
+      'POST', `/api/business-card/orders/${createResponse.payload.order.id}/approve`, adminCookie,
+    );
+    assert.equal(failedApproval.statusCode, 502);
+    assert.equal(failedApproval.payload.order.status, 'send_failed');
+    assert.match(failedApproval.payload.order.mail_error, /Simulated SMTP connection failure/);
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].options.host, 'smtp.test.invalid');
+    assert.equal(deliveries[0].message.to, 'orders@example.invalid');
+    assert.equal(deliveries[0].message.attachments[0].contentType, 'image/jpeg');
+    assert.ok(fs.existsSync(deliveries[0].message.attachments[0].path));
+
+    const retryResponse = await context.send(
+      'POST', `/api/business-card/orders/${createResponse.payload.order.id}/retry`, adminCookie,
+    );
+    assert.equal(retryResponse.statusCode, 200);
+    assert.equal(retryResponse.payload.order.status, 'sent');
+    assert.equal(retryResponse.payload.order.mail_message_id, '<retry-success@example.invalid>');
+    assert.equal(deliveries.length, 2);
+  } finally {
+    nodemailer.createTransport = originalCreateTransport;
+    context.cleanup();
+  }
+});
+
+test('automatic mode sends the order immediately through the test transport', async () => {
+  const context = createBusinessCardTestContext({ mailEnabled: true });
+  const originalCreateTransport = nodemailer.createTransport;
+  const deliveries = [];
+  nodemailer.createTransport = options => ({
+    async sendMail(message) {
+      deliveries.push({ options, message });
+      return { messageId: '<automatic-success@example.invalid>' };
+    },
+  });
+
+  try {
+    const userCookie = context.issueSession({ id: 'USER_AUTO', name: '자동 발송 직원', role: 'USER' });
+    const adminCookie = context.issueSession({ id: 'ADMIN_AUTO', name: '자동 발송 관리자', role: 'ADMIN' });
+    const settingsResponse = await context.send('POST', '/api/business-card/settings', adminCookie, {
+      sendMode: 'automatic', recipientEmail: 'orders@example.invalid',
+    });
+    assert.equal(settingsResponse.statusCode, 200);
+    assert.equal(settingsResponse.payload.sendMode, 'automatic');
+
+    const createResponse = await context.createOrder(userCookie);
+    assert.equal(createResponse.statusCode, 201);
+    assert.equal(createResponse.payload.order.status, 'sent');
+    assert.equal(createResponse.payload.order.approved_by, 'AUTO');
+    assert.equal(createResponse.payload.order.mail_message_id, '<automatic-success@example.invalid>');
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].message.to, 'orders@example.invalid');
+    assert.equal(deliveries[0].message.attachments[0].contentType, 'image/jpeg');
+  } finally {
+    nodemailer.createTransport = originalCreateTransport;
+    context.cleanup();
   }
 });
