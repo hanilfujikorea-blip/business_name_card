@@ -172,7 +172,7 @@ const BusinessCardOrderAdmin: React.FC = () => {
         </section>
 
         <div className="grid gap-6 xl:grid-cols-[420px_1fr]">
-          <aside className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 xl:sticky xl:top-6 xl:self-start">
+          <aside className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 xl:sticky xl:top-[52px] xl:self-start">
             <h3 className="font-black text-slate-900 dark:text-white">기본 발송 설정</h3>
             <div className="mt-5 space-y-5">
               <div>

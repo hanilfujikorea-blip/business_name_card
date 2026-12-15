@@ -669,7 +669,7 @@ const BusinessCardOrder: React.FC<BusinessCardOrderProps> = ({ user }) => {
             )}
           </form>
 
-          <aside className="xl:sticky xl:top-6">
+          <aside className="xl:sticky xl:top-[52px]">
             <div className="rounded-2xl border border-slate-200 bg-slate-900 p-4 shadow-xl dark:border-slate-700 sm:p-6">
               <div className="mb-4 flex items-center justify-between gap-3">
                 <div>
