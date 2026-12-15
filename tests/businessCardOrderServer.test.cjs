@@ -129,6 +129,47 @@ function createBusinessCardTestContext({ mailEnabled = false } = {}) {
   };
 }
 
+test('new applications retain the default and selected quantities in date-sequence history', async () => {
+  const context = createBusinessCardTestContext();
+  try {
+    const userCookie = context.issueSession({ id: 'USER_FLOW', name: '흐름 테스트 직원', role: 'USER' });
+    const dateParts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(new Date());
+    const koreaDate = ['year', 'month', 'day']
+      .map(type => dateParts.find(part => part.type === type).value)
+      .join('');
+
+    const defaultQuantityOrder = await context.createOrder(userCookie);
+    const selectedQuantityOrder = await context.createOrder(userCookie, {
+      quantity: 400,
+      cardData: { englishName: 'SECOND TEST USER' },
+    });
+
+    assert.equal(defaultQuantityOrder.statusCode, 201);
+    assert.equal(defaultQuantityOrder.payload.order.id, `${koreaDate}-1`);
+    assert.equal(defaultQuantityOrder.payload.order.quantity, 200);
+    assert.equal(defaultQuantityOrder.payload.order.status, 'pending_approval');
+
+    assert.equal(selectedQuantityOrder.statusCode, 201);
+    assert.equal(selectedQuantityOrder.payload.order.id, `${koreaDate}-2`);
+    assert.equal(selectedQuantityOrder.payload.order.quantity, 400);
+    assert.equal(selectedQuantityOrder.payload.order.status, 'pending_approval');
+
+    const history = await context.send('GET', '/api/business-card/orders', userCookie);
+    assert.equal(history.statusCode, 200);
+    const historyById = new Map(history.payload.orders.map(order => [order.id, order]));
+    assert.deepEqual([...historyById.keys()].sort(), [
+      defaultQuantityOrder.payload.order.id,
+      selectedQuantityOrder.payload.order.id,
+    ].sort());
+    assert.equal(historyById.get(defaultQuantityOrder.payload.order.id).quantity, 200);
+    assert.equal(historyById.get(selectedQuantityOrder.payload.order.id).quantity, 400);
+  } finally {
+    context.cleanup();
+  }
+});
+
 test('semi-automatic orders persist and failed mail remains retryable', async () => {
   const previousProvider = process.env.DB_PROVIDER;
   const previousMailEnabled = process.env.BUSINESS_CARD_MAIL_ENABLED;
