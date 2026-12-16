@@ -133,38 +133,44 @@ test('new applications retain the default and selected quantities in date-sequen
   const context = createBusinessCardTestContext();
   try {
     const userCookie = context.issueSession({ id: 'USER_FLOW', name: '흐름 테스트 직원', role: 'USER' });
-    const dateParts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
-    }).formatToParts(new Date());
-    const koreaDate = ['year', 'month', 'day']
-      .map(type => dateParts.find(part => part.type === type).value)
-      .join('');
+    const koreaDateOf = value => {
+      const dateParts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+      }).formatToParts(new Date(value));
+      return ['year', 'month', 'day']
+        .map(type => dateParts.find(part => part.type === type).value)
+        .join('');
+    };
 
     const defaultQuantityOrder = await context.createOrder(userCookie);
     const selectedQuantityOrder = await context.createOrder(userCookie, {
       quantity: 400,
       cardData: { englishName: 'SECOND TEST USER' },
     });
+    const defaultOrder = defaultQuantityOrder.payload.order;
+    const selectedOrder = selectedQuantityOrder.payload.order;
+    const firstOrderDate = koreaDateOf(defaultOrder.created_at);
+    const secondOrderDate = koreaDateOf(selectedOrder.created_at);
 
     assert.equal(defaultQuantityOrder.statusCode, 201);
-    assert.equal(defaultQuantityOrder.payload.order.id, `${koreaDate}-1`);
-    assert.equal(defaultQuantityOrder.payload.order.quantity, 200);
-    assert.equal(defaultQuantityOrder.payload.order.status, 'pending_approval');
+    assert.equal(defaultOrder.id, `${firstOrderDate}-1`);
+    assert.equal(defaultOrder.quantity, 200);
+    assert.equal(defaultOrder.status, 'pending_approval');
 
     assert.equal(selectedQuantityOrder.statusCode, 201);
-    assert.equal(selectedQuantityOrder.payload.order.id, `${koreaDate}-2`);
-    assert.equal(selectedQuantityOrder.payload.order.quantity, 400);
-    assert.equal(selectedQuantityOrder.payload.order.status, 'pending_approval');
+    assert.equal(selectedOrder.id, `${secondOrderDate}-${firstOrderDate === secondOrderDate ? 2 : 1}`);
+    assert.equal(selectedOrder.quantity, 400);
+    assert.equal(selectedOrder.status, 'pending_approval');
 
     const history = await context.send('GET', '/api/business-card/orders', userCookie);
     assert.equal(history.statusCode, 200);
     const historyById = new Map(history.payload.orders.map(order => [order.id, order]));
     assert.deepEqual([...historyById.keys()].sort(), [
-      defaultQuantityOrder.payload.order.id,
-      selectedQuantityOrder.payload.order.id,
+      defaultOrder.id,
+      selectedOrder.id,
     ].sort());
-    assert.equal(historyById.get(defaultQuantityOrder.payload.order.id).quantity, 200);
-    assert.equal(historyById.get(selectedQuantityOrder.payload.order.id).quantity, 400);
+    assert.equal(historyById.get(defaultOrder.id).quantity, 200);
+    assert.equal(historyById.get(selectedOrder.id).quantity, 400);
   } finally {
     context.cleanup();
   }
