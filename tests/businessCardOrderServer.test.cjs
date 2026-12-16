@@ -129,6 +129,53 @@ function createBusinessCardTestContext({ mailEnabled = false } = {}) {
   };
 }
 
+test('new applications retain the default and selected quantities in date-sequence history', async () => {
+  const context = createBusinessCardTestContext();
+  try {
+    const userCookie = context.issueSession({ id: 'USER_FLOW', name: '흐름 테스트 직원', role: 'USER' });
+    const koreaDateOf = value => {
+      const dateParts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+      }).formatToParts(new Date(value));
+      return ['year', 'month', 'day']
+        .map(type => dateParts.find(part => part.type === type).value)
+        .join('');
+    };
+
+    const defaultQuantityOrder = await context.createOrder(userCookie);
+    const selectedQuantityOrder = await context.createOrder(userCookie, {
+      quantity: 400,
+      cardData: { englishName: 'SECOND TEST USER' },
+    });
+    const defaultOrder = defaultQuantityOrder.payload.order;
+    const selectedOrder = selectedQuantityOrder.payload.order;
+    const firstOrderDate = koreaDateOf(defaultOrder.created_at);
+    const secondOrderDate = koreaDateOf(selectedOrder.created_at);
+
+    assert.equal(defaultQuantityOrder.statusCode, 201);
+    assert.equal(defaultOrder.id, `${firstOrderDate}-1`);
+    assert.equal(defaultOrder.quantity, 200);
+    assert.equal(defaultOrder.status, 'pending_approval');
+
+    assert.equal(selectedQuantityOrder.statusCode, 201);
+    assert.equal(selectedOrder.id, `${secondOrderDate}-${firstOrderDate === secondOrderDate ? 2 : 1}`);
+    assert.equal(selectedOrder.quantity, 400);
+    assert.equal(selectedOrder.status, 'pending_approval');
+
+    const history = await context.send('GET', '/api/business-card/orders', userCookie);
+    assert.equal(history.statusCode, 200);
+    const historyById = new Map(history.payload.orders.map(order => [order.id, order]));
+    assert.deepEqual([...historyById.keys()].sort(), [
+      defaultOrder.id,
+      selectedOrder.id,
+    ].sort());
+    assert.equal(historyById.get(defaultOrder.id).quantity, 200);
+    assert.equal(historyById.get(selectedOrder.id).quantity, 400);
+  } finally {
+    context.cleanup();
+  }
+});
+
 test('semi-automatic orders persist and failed mail remains retryable', async () => {
   const previousProvider = process.env.DB_PROVIDER;
   const previousMailEnabled = process.env.BUSINESS_CARD_MAIL_ENABLED;
